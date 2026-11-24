@@ -63,7 +63,13 @@ enum class SendOutcome {
 }
 
 /** What went out for a bubble marked by a [SendCheck]: [text] as sent, [display] as shown. */
-internal class UnsettledPrompt(val text: String, val display: String?, val startsTurn: Boolean)
+internal class UnsettledPrompt(
+    val text: String,
+    val display: String?,
+    val startsTurn: Boolean,
+    /** Went by `session.steer`: the agent reads it into the turn, so no user row of the transcript shows it. */
+    val steer: Boolean = false,
+)
 
 sealed interface ChatMessage {
     val key: String
