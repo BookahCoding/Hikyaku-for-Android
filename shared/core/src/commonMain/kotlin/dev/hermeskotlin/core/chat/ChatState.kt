@@ -85,6 +85,8 @@ sealed interface ChatMessage {
         val sentText: String? = null,
         /** When it was sent, in epoch seconds: the stored row's time, or when this device sent it. */
         val timestamp: Double? = null,
+        /** The `submission_id` it went out with on the session authority, which names it when its turn reports its row. */
+        val submissionId: String? = null,
     ) : ChatMessage
 
     /** One reply: streamed text, reasoning and the tools it ran. [streaming] until `message.complete`. */
