@@ -62,8 +62,14 @@ enum class LiveStatus {
     }
 }
 
-/** One live session: its runtime id on the gateway, what it's doing, and its title (blank before it has one). */
-data class LiveSession(val runtimeId: String, val status: LiveStatus, val title: String = "")
+/**
+ * One live session: its runtime id on the gateway, what it's doing, its title (blank before it has one), and
+ * where it came from (`cli`, `cron`, …; blank when the gateway doesn't say).
+ */
+data class LiveSession(val runtimeId: String, val status: LiveStatus, val title: String = "", val source: String = "") {
+    /** A scheduled job's run: nobody's chat, and its result reaches the phone through the Inbox, not as a reply. */
+    val isCron: Boolean get() = source == "cron"
+}
 
 /** The gateway's live sessions by stored session id, as asked at [askedAtMillis] (epoch ms; 0 before any answer). */
 data class LiveSessions(val rows: Map<String, LiveSession> = emptyMap(), val askedAtMillis: Long = 0) {
@@ -145,7 +151,7 @@ class ActiveSessions(
             val obj = runCatching { row.jsonObject }.getOrNull() ?: return@mapNotNull null
             val key = obj.string("session_key")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
             val runtimeId = obj.string("id")?.takeIf { it.isNotBlank() } ?: key
-            key to LiveSession(runtimeId, LiveStatus.parse(obj.string("status")), obj.string("title").orEmpty())
+            key to LiveSession(runtimeId, LiveStatus.parse(obj.string("status")), obj.string("title").orEmpty(), obj.string("source").orEmpty())
         }.toMap()
 
     private companion object {

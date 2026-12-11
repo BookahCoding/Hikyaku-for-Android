@@ -184,7 +184,9 @@ class SessionWatcher(
             val openId = host.session.value?.state?.value?.storedSessionId
             val side = host.sideChats.value
             for ((storedId, row) in live.rows) {
-                if (!row.status.running || storedId == openId || storedId in side || row.title == BotsApi.BOT_CHAT_TITLE) continue
+                // A cron run isn't a chat: a script-gated one that stays silent still shows as running for a moment,
+                // and attaching after it ended would tell an empty "Finished." reply for it.
+                if (!row.status.running || row.isCron || storedId == openId || storedId in side || row.title == BotsApi.BOT_CHAT_TITLE) continue
                 // Compressing a chat goes on in a new stored session on the same runtime: the same chat, renamed.
                 _chats.value.values.firstOrNull { it.runtimeId == row.runtimeId && it.storedId != storedId }?.let { old ->
                     _chats.update { all -> all[old.storedId]?.let { all - old.storedId + (storedId to it.copy(storedId = storedId)) } ?: all }

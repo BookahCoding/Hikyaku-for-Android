@@ -31,7 +31,7 @@ import kotlin.test.assertTrue
 class SessionWatcherTest {
 
     /** A live row: stored id, status, title. Runtime ids are `rt-<stored id>` unless given. */
-    private data class Row(val key: String, val status: String, val title: String = "Chat $key", val runtime: String = "rt-$key")
+    private data class Row(val key: String, val status: String, val title: String = "Chat $key", val runtime: String = "rt-$key", val source: String = "cli")
 
     /** What the fake gateway lists as live, and what `session.activate` hands back as open requests. */
     private val live = MutableStateFlow(listOf<Row>())
@@ -57,7 +57,7 @@ class SessionWatcherTest {
                 val sid = call.param("session_id").orEmpty()
                 when (call.method) {
                     "session.active_list" -> live.value.joinToString(",", """{"sessions":[""", "]}") {
-                        """{"id":"${it.runtime}","session_key":"${it.key}","status":"${it.status}","title":"${it.title}"}"""
+                        """{"id":"${it.runtime}","session_key":"${it.key}","status":"${it.status}","title":"${it.title}","source":"${it.source}"}"""
                     }
                     "session.activate" -> {
                         val result = """{"session_id":"$sid","running":$activateRunning,"open_requests":$openRequests}"""
@@ -106,6 +106,22 @@ class SessionWatcherTest {
         runCurrent()
         assertEquals(setOf("a"), setup.watcher.chats.value.keys)
         assertEquals(listOf("rt-a"), sentMethods("session.activate").map { it["params"]!!.jsonObject["session_id"]!!.jsonPrimitive.content })
+    }
+
+    @Test
+    fun aCronRunIsNeverAttachedSoItsEndIsNoReply() = runTest {
+        // A script-gated job that stayed silent: listed as running for a moment, already over when attached.
+        activateRunning = false
+        live.value = listOf(Row("cron", "working", title = "kanban-changes · Dec 11 17:20", source = "cron"), Row("a", "working"))
+        val watcher = setup().watcher
+        val ends = mutableListOf<WatchedTurnEnd>()
+        backgroundScope.launch { watcher.turnEnds.collect { ends += it } }
+        watcher.chats.first { "a" in it }
+        advanceTimeBy(10_001)
+        runCurrent()
+        assertEquals(setOf("a"), watcher.chats.value.keys)
+        assertEquals(listOf("rt-a"), sentMethods("session.activate").map { it["params"]!!.jsonObject["session_id"]!!.jsonPrimitive.content })
+        assertTrue(ends.none { it.storedId == "cron" })
     }
 
     @Test
