@@ -83,6 +83,8 @@ uses. The protocol itself is described in [hermes-protocol-research.md](hermes-p
 - [x] Re-attach (`session.resume`) and refetch the transcript after a reconnect; rebuild a running turn from `inflight`
 - [x] Exact event replay after reconnect (`session.events.since`): the last applied `seq` is tracked per runtime session and the missed events go through the same reducer, overlap with live frames dropped by seq; a gap in the live stream is filled the same way. A truncated ring, another `replay_epoch` or an older gateway fall back to the transcript refetch and `inflight`. The chat shows "Reconnecting…" / "Waiting for network…" while the link is down
 - [x] Connection-state indicator in the UI (connecting, connected, retrying with countdown, refused, session expired)
+- [x] Gateways that run their chats on the session authority (`gateway.ready` `session_authority`, such as the gateway-hosted Webapp on :9120): new chats and sends go in the shape its contracts take (`source: "gui"`, no `cols`, `reasoning`/`service_tier` for the picks, a `request_id` and a `submission_id`), and every request about a named profile's chat carries that profile, which routes it to the connection holding the chat. Such a gateway seeds no new chat, so the start instruction is left out there. It runs a command only in a chat, so the herald-push plugin (Notifications anywhere, phone tools, the Inbox) is talked to in one hidden chat, found again by its title (#454)
+- [ ] The rest on session-authority gateways: titled chats (threads, Bot Chat) without `session.title`, stop, steer and approvals with `execution_generation`, edit-and-resend as a `rewind`, and the start instruction
 
 ### 3. Sessions
 - [x] Session list with title, preview, model, last-active time, source, message count, and pinned/archived state (`GET /api/sessions?order=recent`, paged; same REST endpoint Desktop uses because the WS `session.list` row has no model or last-active time)
@@ -106,7 +108,7 @@ uses. The protocol itself is described in [hermes-protocol-research.md](hermes-p
 - [x] Search sessions by title, session id and message text from the sidebar search button (`GET /api/sessions/search`, debounced, with match snippet)
 
 ### 4. Chat
-- [x] Send a prompt (`prompt.submit`); prompts sent mid-turn are marked queued; unsent text returns to the composer
+- [x] Send a prompt (`prompt.submit`); prompts sent mid-turn are marked queued; unsent text returns to the composer. On the session authority the turn a `message.start` begins is named by its `admission_id`, so a queued prompt stops showing "Queued" when its own turn starts, even when that start is read before the `prompt.submit` reply or the turn before it ended unseen; a turn's end that names the prompt clears it too
 - [x] A prompt that lost its reply offers Check delivery (reads the transcript again), Resend (warns first that Hermes may get it twice) and Edit; nothing resends on its own. The chat's title line tells no connection, connecting again and signed out apart
 - [x] Streaming assistant text (`message.start`, `message.delta`, `message.complete`), including outcome (complete / stopped / error)
 - [x] Interim commentary (`message.interim`), folded into the reply
@@ -146,7 +148,7 @@ uses. The protocol itself is described in [hermes-protocol-research.md](hermes-p
 - [x] Vault prompts: the password manager's master password (`vault.unlock_prompt`, masked), a sign-in code (`vault.code`, with one-time-code autofill) and a login to save for the page the agent is on (`vault.save_login`, with username and password autofill); Skip and Don't save send an empty value, and the notification opens the chat instead of answering inline
 
 ### 7. Settings (MVP)
-- [x] Model picker in the composer (`model.options`), switched per chat (`config.set model … --session`; picks before the first send go into `session.create`), with a confirm for expensive models
+- [x] Model picker in the composer (`model.options`), switched per chat (`config.set model … --session`; on the session authority, which refuses that, a `session.mutate` `model` fenced by the session's revision and execution generation, confirmed with the gateway's `confirm` token; picks before the first send go into `session.create`), with a confirm for expensive models
 - [x] Star the models you use most (kept on the device): the picker opens on Your models, starred and recently picked, with chips for All and for each provider
 - [x] One row per model: the same model from several providers shows once, with a pill per provider (and its price) to pick which
 - [x] Ranked model search: name starts first, then words, then anywhere; "op55" finds Opus 5.5; the start of a provider's name lists its models after the name matches
@@ -192,7 +194,7 @@ uses. The protocol itself is described in [hermes-protocol-research.md](hermes-p
 - [ ] Wake word (phone mic → `wake.feed`, `wake.detected`)
 
 ### Slash commands & composer
-- [x] Slash command catalog and autocomplete (`commands.catalog`, `complete.slash`, `slash.exec`, `command.dispatch`; skills, plus Desktop's own `/new`, `/model`, `/resume`, `/stop`, `/compress`, `/status`, `/btw`, `/reasoning`, `/yolo`, `/title`, `/branch`, `/profile`, `/handoff`, `/skin`)
+- [x] Slash command catalog and autocomplete (`commands.catalog`, `complete.slash`, `slash.exec`, `command.dispatch`; skills, plus Desktop's own `/new`, `/model`, `/resume`, `/stop`, `/compress`, `/status`, `/btw`, `/reasoning`, `/yolo`, `/title`, `/branch`, `/profile`, `/handoff`, `/skin`). `/stop` stops only this chat's background processes: `process.stop` with its `session_id` on the session authority, `process.list` + `process.kill` on the legacy sidecar, whose `process.stop` kills every chat's
 - [x] Pet: Petdex gallery, adopt or put away, animated on the composer by the agent's activity (`pet.gallery`, `pet.info`, `pet.select`, `pet.disable`; `/pet`)
 - [x] Journey: learned skills and memories by month, with their text (`/api/learning/graph`, `/api/learning/node`; `/journey`)
 - [x] BTW side questions (`/btw` → `prompt.btw`, answered in place by `btw.complete`)
@@ -201,13 +203,14 @@ uses. The protocol itself is described in [hermes-protocol-research.md](hermes-p
 - [x] Drafts: each chat keeps its unsent text (stored, survives a restart) and picked files (in memory) when you switch chats; the session list marks it "Draft"
 - [x] Suggested replies: with the community Next Prompt plugin on the gateway (`GET /api/plugins/next-prompt/suggestion`, `POST …/dismiss`), the reply the agent expects next sits as a chip above an empty composer; a tap puts it in the composer without sending, × dismisses it for every client. Settings → Chat → Suggested replies turns it off, shows whether the plugin is there, and offers to install it at a pinned commit (`plugins.manage`); a gateway that only serves new plugins' routes after a restart says so
 - [ ] Suggested replies as quick-reply choices in reply notifications
-- [x] Undo and branch from the composer (`/undo` hands the last prompt back; `/branch` → `session.branch_whole` / `session.branch`)
-- [x] Undo and branch from a message: a ⋯ menu on each message with Copy, Edit last prompt (`/undo`, then the transcript reloads) and Branch from here (`session.branch` with the message's position), each change explained before it happens
+- [x] Undo and branch from the composer (`/undo` hands the last prompt back; `/branch` → `session.branch_whole` / `session.branch`; on the session authority, which has neither, a `session.mutate` `branch` fenced by the session's revision and execution generation, sent once more at the fences a stale refusal gives, #467)
+- [x] Undo and branch from a message: a ⋯ menu on each message with Copy, Edit last prompt (`/undo`, then the transcript reloads) and Branch from here (`session.branch` with the message's position, or `session.mutate` through its newest row on the session authority), each change explained before it happens
 - [x] Regenerate a reply and edit any prompt: one `prompt.submit` with `truncate_before_row_id` (the prompt's stored row), `confirm_truncate` and `confirm_empty_truncate` cuts the transcript and sends in its place; asks before discarding later messages; off mid-turn and for prompts the live agent no longer holds
 - [x] A finished reply's Copy, Regenerate and Branch sit on the right, under the thumb, with Copy last; its token usage moves to the left
 - [x] Comment on part of a reply: select text and pick Comment; a numbered card with a note waits above the composer and the text stays highlighted. Each comment names its place (the reply, list item, code block line, tool or command output) and quotes the sentence or line around the selection, so a repeated word is still found; they go out together in one message, shown as cards in the sent bubble. Also on a prompt (its long-press menu), tool and command output and subagent results
 - [x] Explain (asks at once when nothing else is waiting) and Ask aside (a `/btw` about the selection) in the same selection menu
 - [x] Context compression (`/compress` → `session.compress`)
+- [x] `/title`, `/compress`, `/status` and account limits on session-authority gateways, which refuse `session.title`, `session.compress`, `session.status` and `session.usage`: `/title` and `/compress` are a `session.mutate` `rename` and `compress {focus}` fenced by the chat's revision and execution generation (sent once more at the fences a stale refusal gives; a rename to a taken title, which that gateway answers with a bare internal error, says the title may be taken), `/status` is `slash.exec status`, and account limits are `session.account_usage` `lines` and `nous_lines` (none before hermes-agent v0.23.2)
 - [x] Context breakdown in the usage sheet (`session.context_breakdown`): the window split by system prompt, tools, skills, memory, conversation and the rest, plus the files read in
 
 ### Agents & processes

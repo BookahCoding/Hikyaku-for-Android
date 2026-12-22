@@ -28,6 +28,8 @@ import dev.hermeskotlin.core.models.ReasoningEffort
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +44,8 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
@@ -96,6 +100,23 @@ class ChatSession(
     private val attachMutex = Mutex()
 
     /**
+     * The gateway's `execution_generation` for the attached runtime session (captured from `session.resume`,
+     * `session.create`, `prompt.submit`, and turn events). Required by canonical session-authority controls.
+     */
+    @kotlin.concurrent.Volatile
+    private var executionGeneration: Long? = null
+
+    /** The session authority's `confirm` token for the last guarded pick: model, provider, token. */
+    private var modelConfirm: Triple<String, String, String>? = null
+
+    /**
+     * The session authority's `revision` for the attached session (from `session.resume`, `session.create`,
+     * `session.info` and `session.updated`), which a `session.mutate` presents as `expected_revision`.
+     */
+    @kotlin.concurrent.Volatile
+    private var revision: Long? = null
+
+    /**
      * Prompts this client submitted whose turn hasn't started yet. A `message.start` beyond them is a
      * turn another client (Desktop, CLI, a messaging platform) started: the gateway sends no event with
      * that prompt, so the transcript is refetched to show it.
@@ -136,6 +157,12 @@ class ChatSession(
 
     /** Live events held back while the gap before them is filled; null when nothing is being caught up. */
     private var held: MutableList<GatewayEvent>? = null
+
+    /**
+     * On the session authority, the events that came while an attach was in flight; null otherwise. It subscribes this
+     * socket before its `session.resume` reply is read, so an approval or a turn's end can land in between.
+     */
+    @kotlin.concurrent.Volatile private var early: MutableList<GatewayEvent>? = null
 
     /** Orders applying events, holding them and filling gaps, which run on different threads. Never held across I/O. */
     private val streamMutex = Mutex()
@@ -238,16 +265,24 @@ class ChatSession(
             uploadClient = client
             uploadRuntimeId = runtimeId
             val refs = attachments.mapNotNull { upload(client, runtimeId, it, queuedImages) }
+            // The session authority answers before the prompt's row is written; its turn's end names the row by this id.
+            // On the bubble before it goes: a short turn can end before this reads the reply.
+            val submissionId = if (client.sessionAuthority) newRequestId() else null
+            if (submissionId != null) {
+                _state.update { it.copy(messages = it.messages.updateUser(key) { u -> u.copy(submissionId = submissionId) }) }
+            }
             submitted = true
             val result = client.request(
                 "prompt.submit",
                 buildJsonObject {
                     put("session_id", runtimeId)
+                    submissionId?.let { put("submission_id", it) }
                     // Like Desktop: the file references first, then what was typed.
                     put("text", (refs + visible).filter { it.isNotEmpty() }.joinToString("\n\n"))
                     if (queue) put("queued", true)
                 },
             ) as? JsonObject
+            result.long("execution_generation")?.let { executionGeneration = it }
             rowExists = true
             val status = result.string("status")
             // Steering or redirecting folds the text into the running turn instead of starting one.
@@ -255,11 +290,18 @@ class ChatSession(
             // The row written for it, so it can be regenerated or edited before the transcript is read again.
             val rowId = result.long("user_row_id")
             val sentText = visible.takeIf { attachments.isEmpty() && display == null && it.isNotEmpty() }
+            // The session authority's id for it, which its turn's events carry.
+            val admissionId = result.string("admission_id")?.takeIf { client.sessionAuthority }
             _state.update { state ->
+                // The session authority answers every prompt "queued", one that starts a turn too. Marked so, a prompt
+                // whose turn began before this read the reply would wait for a start that has already come.
+                val started = admissionId != null && admissionId in state.startedAdmissions
+                val held = status == "queued" && !(client.sessionAuthority && startsTurn) && !started
                 val sent = state.copy(
-                    running = true,
+                    // A turn whose start was read first has said whether it still runs, its end too.
+                    running = state.running || !started,
                     messages = state.messages.updateUser(key) {
-                        it.copy(pending = false, queued = status == "queued", rowId = rowId, sentText = sentText)
+                        it.copy(pending = false, queued = held, rowId = rowId ?: it.rowId, sentText = sentText, admissionId = admissionId)
                     },
                 )
                 // What streamed before the correction stays above it; the rest of the turn continues below.
@@ -300,6 +342,7 @@ class ChatSession(
         key: String,
         arrived: Boolean?,
         prompt: UnsettledPrompt,
+        unknownError: String = LOST_WHILE_SENDING,
         takeBack: suspend () -> Unit,
     ): SendOutcome {
         when (arrived) {
@@ -321,7 +364,7 @@ class ChatSession(
                 unsettled[key] = prompt
                 _state.update { state ->
                     state.copy(
-                        error = "Lost the connection while sending. Check that it isn't running before you send it again.",
+                        error = unknownError,
                         messages = state.messages.updateUser(key) { it.copy(pending = false, check = SendCheck.Unknown) },
                     )
                 }
@@ -352,8 +395,10 @@ class ChatSession(
             messages.take(index).count { m -> m is ChatMessage.User && !m.pending && m.check == null }
         }
         val arrived = findInTranscript(bubble.text, key, before)
+        // A steer the agent read is kept in no user row, so a miss can't say it's safe to send again, mid-turn or after.
+        val steerUnseen = arrived == false && unsettled[key]?.steer == true
         // A correction or a queued prompt is written only once the turn takes it in, so mid-turn a miss proves nothing.
-        val mayBeWaiting = arrived == false && unsettled[key]?.startsTurn == false && _state.value.running
+        val mayBeWaiting = arrived == false && !steerUnseen && unsettled[key]?.startsTurn == false && _state.value.running
         when {
             arrived == true -> {
                 rowExists = true
@@ -361,12 +406,14 @@ class ChatSession(
                 _state.update { it.copy(error = null, messages = it.messages.updateUser(key) { u -> u.copy(check = null) }) }
                 loadHistory()
             }
-            arrived == false && !mayBeWaiting ->
+            arrived == false && !mayBeWaiting && !steerUnseen ->
                 _state.update { it.copy(error = null, messages = it.messages.updateUser(key) { u -> u.copy(check = SendCheck.NotReceived) }) }
             else -> _state.update { state ->
                 state.copy(
                     error = if (mayBeWaiting) {
                         "Shisha may still be holding it for the running turn. Check again once the turn ends."
+                    } else if (steerUnseen) {
+                        "A steer isn't saved in the conversation, so it can't be checked. See whether the reply followed it."
                     } else {
                         "Couldn't read the conversation to check. Try again once connected."
                     },
@@ -403,11 +450,13 @@ class ChatSession(
     /**
      * Rewinds the chat to prompt [key] and sends [text] in its place: a regenerate sends the prompt's own text
      * again, an edit a new one. The prompt and everything after it go, here and on the gateway, in one
-     * `prompt.submit` that cuts the stored transcript before the prompt's row, as Desktop's rewind does. Only
+     * `prompt.submit` that cuts the stored transcript before the prompt's row, as Desktop's rewind does. The session
+     * authority takes the cut and the prompt apart instead ([mutateRewind], then a plain `prompt.submit`). Only
      * between turns, and only for a prompt with a stored row ([ChatMessage.User.rowId]).
      *
-     * Refused (busy, or the gateway can't find the row any more): nothing changed, and [SendOutcome.NotSent].
-     * When the link drops before the answer, the stored transcript says whether it went.
+     * Refused (busy, the chat changed elsewhere, or the gateway can't find the row any more): nothing changed, and
+     * [SendOutcome.NotSent]. When the link drops before the answer, the stored transcript says whether it went. On
+     * the session authority the prompt can fail after the cut is made: it stays, marked, as [SendOutcome.Unsettled].
      */
     suspend fun rewind(key: String, text: String): SendOutcome {
         val trimmed = text.trim()
@@ -436,20 +485,38 @@ class ChatSession(
         }
         ownTurnsPending++
         var submitted = false
+        // The session authority cut the chat in a request of its own, before the prompt's.
+        var cut = false
         return try {
             val runtimeId = ensureAttached(client)
             submitted = true
-            val result = client.request(
-                "prompt.submit",
-                buildJsonObject {
-                    put("session_id", runtimeId)
-                    put("text", trimmed)
-                    put("truncate_before_row_id", rowId)
-                    put("confirm_truncate", true)
-                    // Cutting at the first prompt can empty the transcript (all but a hidden starting instruction), which the gateway wants said outright.
-                    put("confirm_empty_truncate", true)
-                },
-            ) as? JsonObject
+            val result = if (client.sessionAuthority) {
+                mutateRewind(client, runtimeId, rowId)
+                cut = true
+                // Its row comes with its turn's end, named by this id (as for a prompt sent from the composer).
+                val submissionId = newRequestId()
+                _state.update { it.copy(messages = it.messages.updateUser(newKey) { u -> u.copy(submissionId = submissionId) }) }
+                (client.request(
+                    "prompt.submit",
+                    buildJsonObject {
+                        put("session_id", runtimeId)
+                        put("submission_id", submissionId)
+                        put("text", trimmed)
+                    },
+                ) as? JsonObject)?.also { reply -> reply.long("execution_generation")?.let { executionGeneration = it } }
+            } else {
+                client.request(
+                    "prompt.submit",
+                    buildJsonObject {
+                        put("session_id", runtimeId)
+                        put("text", trimmed)
+                        put("truncate_before_row_id", rowId)
+                        put("confirm_truncate", true)
+                        // Cutting at the first prompt can empty the transcript (all but a hidden starting instruction), which the gateway wants said outright.
+                        put("confirm_empty_truncate", true)
+                    },
+                ) as? JsonObject
+            }
             if (result.string("status") !in TURN_STARTING_STATUSES) ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
             // The stored rows decide once the turn is over, so what shows matches the gateway's transcript.
             rewound = true
@@ -457,7 +524,8 @@ class ChatSession(
                 state.copy(
                     running = true,
                     messages = state.messages.updateUser(newKey) {
-                        it.copy(pending = false, rowId = result.long("user_row_id"), sentText = trimmed)
+                        // The session authority's reply has no row; a short turn may have given it one already.
+                        it.copy(pending = false, rowId = result.long("user_row_id") ?: it.rowId, sentText = trimmed)
                     },
                 )
             }
@@ -466,11 +534,13 @@ class ChatSession(
             throw e
         } catch (e: Exception) {
             ownTurnsPending = (ownTurnsPending - 1).coerceAtLeast(0)
+            if (cut) return keepPromptAfterCut(newKey, trimmed, e)
             if (submitted && e !is RpcException) {
                 // No answer: the cut may have happened. The transcript shows which, and its last prompt says whether this went.
                 _state.update { state -> state.copy(messages = state.messages.filterNot { it.key == newKey }) }
                 loadHistory()
-                val arrived = _state.value.historyRead &&
+                // The session authority's prompt never went: its cut got no answer.
+                val arrived = !client.sessionAuthority && _state.value.historyRead &&
                     (_state.value.messages.lastOrNull { it is ChatMessage.User } as? ChatMessage.User)?.text == trimmed
                 if (arrived) {
                     rewound = true
@@ -479,7 +549,14 @@ class ChatSession(
                 _state.update { it.copy(error = "Lost the connection while sending. The chat shows what Shisha has.") }
                 return SendOutcome.NotSent
             }
-            val stale = (e as? RpcException)?.code in STALE_REWIND_CODES
+            val rpc = e as? RpcException
+            // The session authority's refusals of the cut, which wrote nothing: they come by reason, under one code.
+            val fenced = client.sessionAuthority && rpc?.reason in FENCE_REFUSALS
+            val busy = rpc?.code == BUSY || (client.sessionAuthority && rpc?.reason == "session_busy")
+            val stale = rpc?.code in STALE_REWIND_CODES ||
+                (client.sessionAuthority && rpc?.reason == "invalid_params" && rpc?.data.string("field") == "target_message_id")
+            // A session authority without `session.mutate` has no other way to cut: its `prompt.submit` refuses the keys.
+            val noCut = client.sessionAuthority && rpc?.code == METHOD_NOT_FOUND
             val refused = SessionRefusal.of(e)
             _state.update { state ->
                 state.copy(
@@ -487,17 +564,78 @@ class ChatSession(
                     refused = refused,
                     error = when {
                         refused != null -> null
-                        (e as? RpcException)?.code == BUSY -> BUSY_MESSAGE
+                        busy -> BUSY_MESSAGE
                         stale -> "This message can't be changed any more."
+                        fenced -> CHANGED_ELSEWHERE
+                        noCut -> "This gateway can't cut a chat back. Update Hermes to edit or regenerate here."
                         else -> e.message ?: "Couldn't send the message."
                     },
                 )
             }
             // The gateway's transcript isn't what this chat shows; show it as it is.
-            if (stale) loadHistory()
+            if (stale || fenced || (busy && client.sessionAuthority)) loadHistory()
             SendOutcome.NotSent
         }
     }
+
+    /**
+     * A rewind's cut on the session authority, whose `prompt.submit` takes no truncation keys: a `rewind` through
+     * `session.mutate` at the prompt's row [rowId], fenced by the session's revision and execution generation as
+     * Hermes Desktop sends it. The prompt goes after, in a plain `prompt.submit`. A refusal wrote nothing; one for
+     * stale fences carries the current ones, kept for the next try rather than sent again here, since the chat it
+     * would cut is no longer the one shown.
+     */
+    private suspend fun mutateRewind(client: JsonRpcClient, runtimeId: String, rowId: Long) {
+        val receipt = try {
+            client.request(
+                "session.mutate",
+                buildJsonObject {
+                    put("session_id", runtimeId)
+                    put("request_id", newRequestId())
+                    // Unknown only if the gateway sent neither; its refusal then says what they are.
+                    put("expected_revision", revision ?: 0)
+                    put("expected_generation", executionGeneration ?: 0)
+                    put("operation", "rewind")
+                    putJsonObject("payload") { put("target_message_id", rowId) }
+                },
+            ) as? JsonObject
+        } catch (e: RpcException) {
+            if (e.reason in FENCE_REFUSALS) {
+                e.data.long("revision")?.let { revision = it }
+                e.data.long("execution_generation")?.let { executionGeneration = it }
+            }
+            throw e
+        }
+        receipt.long("revision")?.let { seen -> revision = maxOf(revision ?: seen, seen) }
+        receipt.long("execution_generation")?.let { executionGeneration = it }
+    }
+
+    /**
+     * The session authority cut the chat, but the prompt [key] that was to follow didn't go ([e]). The chat shows the
+     * cut, and the prompt stays under it to send again: turned down, Hermes hasn't got it; with no answer, it may have.
+     */
+    private suspend fun keepPromptAfterCut(key: String, text: String, e: Exception): SendOutcome {
+        loadHistory()
+        val refused = SessionRefusal.of(e)
+        unsettled[key] = UnsettledPrompt(text, display = null, startsTurn = true)
+        _state.update { state ->
+            state.copy(
+                refused = refused,
+                error = when {
+                    refused != null -> null
+                    e is RpcException -> "The chat was cut back, but your message didn't go. Send it again."
+                    else -> "Lost the connection while sending. Check that it isn't running before you send it again."
+                },
+                messages = state.messages.updateUser(key) {
+                    it.copy(pending = false, check = if (e is RpcException) SendCheck.NotReceived else SendCheck.Unknown)
+                },
+            )
+        }
+        return SendOutcome.Unsettled
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    private fun newRequestId(): String = Uuid.random().toString()
 
     /**
      * Whether the transcript has a prompt more than the [before] shown ahead of the send, the latest being
@@ -681,8 +819,22 @@ class ChatSession(
         }
     }
 
-    /** `/compress`: summarizes older turns through `session.compress` (the slash worker times out on it). */
+    /**
+     * `/compress`: summarizes older turns through `session.compress` (the slash worker times out on it). The
+     * session authority has none: there it is a `session.mutate` `compress`.
+     */
     suspend fun compress(focus: String) = runOnGateway("/compress", COMPRESS_TIMEOUT_MS) { client, runtimeId ->
+        if (client.sessionAuthority) {
+            val result = mutateFenced(client, runtimeId, "compress", CHANGED_WHILE_COMPRESSING, COMPRESS_TIMEOUT_MS) {
+                if (focus.isNotBlank()) put("focus", focus.trim())
+            }
+            // gateway/session_mutation_compress.py: a compress that removed nothing says `noop`; the summary words
+            // the outcome as /compress does.
+            val summary = result?.get("summary") as? JsonObject
+            if (result.string("status") != "noop" && summary.boolean("noop") != true) scope.launch { loadHistory() }
+            return@runOnGateway listOfNotNull(summary.string("headline"), summary.string("token_line"), summary.string("note"))
+                .map { it.trim() }.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { "Compressed." }
+        }
         val result = client.request(
             "session.compress",
             buildJsonObject {
@@ -705,22 +857,41 @@ class ChatSession(
         }
     }
 
-    /** `/status`: the session report from `session.status`. */
+    /**
+     * `/status`: the session report from `session.status`, or on the session authority, which has none, from
+     * `slash.exec status` (the same report, gateway/session_commands.py).
+     */
     suspend fun status() = runOnGateway("/status") { client, runtimeId ->
-        val result = client.request("session.status", buildJsonObject { put("session_id", runtimeId) }) as? JsonObject
+        val result = if (client.sessionAuthority) {
+            client.request(
+                "slash.exec",
+                buildJsonObject {
+                    put("session_id", runtimeId)
+                    put("command", "status")
+                },
+                timeoutMs = COMMAND_TIMEOUT_MS,
+            ) as? JsonObject
+        } else {
+            client.request("session.status", buildJsonObject { put("session_id", runtimeId) }) as? JsonObject
+        }
         result.string("output") ?: "No status."
     }
 
     /**
-     * The provider account's limits and credits as the gateway words them (`session.usage`
-     * `account_lines` / `credits_lines`, e.g. a quota window); empty when there are none or offline.
+     * The provider account's limits and credits as the gateway words them (`session.usage` `account_lines` /
+     * `credits_lines`, or on the session authority `session.account_usage` `lines` / `nous_lines`, e.g. a quota
+     * window); empty when there are none, offline, or on a gateway without the call (an authority before
+     * hermes-agent v0.23.2).
      */
     suspend fun accountLimits(): List<String> {
         val client = connectedClient() ?: return emptyList()
         val runtimeId = _state.value.runtimeSessionId ?: return emptyList()
         return try {
-            val result = client.request("session.usage", buildJsonObject { put("session_id", runtimeId) }) as? JsonObject
-            listOf("account_lines", "credits_lines").flatMap { key ->
+            val authority = client.sessionAuthority
+            val method = if (authority) "session.account_usage" else "session.usage"
+            val result = client.request(method, buildJsonObject { put("session_id", runtimeId) }) as? JsonObject
+            val keys = if (authority) listOf("lines", "nous_lines") else listOf("account_lines", "credits_lines")
+            keys.flatMap { key ->
                 (result?.get(key) as? JsonArray).orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
             }
         } catch (e: CancellationException) {
@@ -922,20 +1093,86 @@ class ChatSession(
         return null
     }
 
-    /** `/stop`: stops the reply, then the background processes the agent left running (`process.stop`). */
-    suspend fun stopEverything() = runOnGateway("/stop") { client, runtimeId ->
-        val lines = mutableListOf<String>()
-        if (_state.value.running) {
-            client.request("session.interrupt", buildJsonObject { put("session_id", runtimeId) })
-            lines += "Stopped the reply."
+    /**
+     * `/stop`: stops the reply, then the background processes this chat's agent left running. Other chats' processes
+     * are left alone. When the reply was stopped but the processes couldn't be, the card says both.
+     */
+    suspend fun stopEverything() {
+        val started = TimeSource.Monotonic.markNow()
+        runOnGateway("/stop") { client, runtimeId ->
+            val lines = mutableListOf<String>()
+            var sessionId = runtimeId
+            if (_state.value.running) {
+                sessionId = interruptOnGateway(client, runtimeId)
+                lines += "Stopped the reply."
+            }
+            val stop = ProcessStop()
+            try {
+                // Within /stop's own time limit, so a slow kill can't take "Stopped the reply." with it.
+                withTimeoutOrNull(COMMAND_TIMEOUT_MS.milliseconds - started.elapsedNow()) {
+                    stopProcesses(client, sessionId, stop)
+                } ?: run { stop.failure = stop.failure ?: RpcTimeoutException("process.kill") }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                stop.failure = e
+            }
+            val failure = stop.failure
+            if (failure != null && stop.stopped == 0 && lines.isEmpty()) throw failure
+            if (failure == null || stop.stopped > 0) {
+                lines += when (stop.stopped) {
+                    0 -> "No background processes were running."
+                    1 -> "Stopped 1 background process."
+                    else -> "Stopped ${stop.stopped} background processes."
+                }
+            }
+            if (failure != null) {
+                val which = if (stop.stopped > 0) "every background process" else "the background processes"
+                lines += "Couldn't stop $which: ${failure.message ?: "the gateway didn't say why."}"
+            }
+            lines.joinToString("\n")
         }
-        val killed = (client.request("process.stop", JsonObject(emptyMap())) as? JsonObject).int("killed") ?: 0
-        lines += when (killed) {
-            0 -> "No background processes were running."
-            1 -> "Stopped 1 background process."
-            else -> "Stopped $killed background processes."
+    }
+
+    /** How far `/stop` got with this chat's background processes: how many it stopped, and the first thing that failed. */
+    private class ProcessStop {
+        var stopped = 0
+        var failure: Exception? = null
+    }
+
+    /**
+     * Stops the background processes of chat [sessionId], counting them in [stop]. On the session authority that is
+     * `process.stop` (gateway/session_ancillary.py stop_processes). The legacy sidecar's `process.stop` is the
+     * registry-wide `kill_all`, every chat's processes, so there it's this chat's `process.list` and a `process.kill`
+     * for each running one. One kill failing doesn't keep the others from being tried.
+     */
+    private suspend fun stopProcesses(client: JsonRpcClient, sessionId: String, stop: ProcessStop) {
+        if (client.sessionAuthority) {
+            val result = client.request("process.stop", buildJsonObject { put("session_id", sessionId) }) as? JsonObject
+            stop.stopped = result.int("killed") ?: 0
+            return
         }
-        lines.joinToString("\n")
+        val listed = client.request("process.list", buildJsonObject { put("session_id", sessionId) }) as? JsonObject
+        BackgroundProcess.parseList(listed).filter { it.running }.forEach { process ->
+            try {
+                val result = client.request(
+                    "process.kill",
+                    buildJsonObject {
+                        put("session_id", sessionId)
+                        put("process_id", process.id)
+                    },
+                ) as? JsonObject
+                when (result.string("status")) {
+                    "killed" -> stop.stopped++
+                    // tools/process_registry.py kill_process: a failed kill is a result, not a JSON-RPC error.
+                    "error" -> stop.failure = stop.failure ?: Exception(result.string("error"))
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                stop.failure = stop.failure ?: e
+            }
+        }
     }
 
     /**
@@ -1106,8 +1343,24 @@ class ChatSession(
         if (on) "YOLO on: this chat runs tools without asking for approval." else "YOLO off: risky tools ask for approval again."
     }
 
-    /** `/title <name>`: renames the chat through `session.title` (REST can't address a live session's row yet). */
+    /**
+     * `/title <name>`: renames the chat through `session.title` (REST can't address a live session's row yet). The
+     * session authority has none: there it is a `session.mutate` `rename`.
+     */
     suspend fun retitle(title: String) = runOnGateway("/title") { client, runtimeId ->
+        if (client.sessionAuthority) {
+            val result = try {
+                mutateFenced(client, runtimeId, "rename", CHANGED_WHILE_RENAMING) { put("title", title.trim()) }
+            } catch (e: RpcException) {
+                // hermes-agent (v0.23.4) answers a title another chat has with a bare internal error: the store's
+                // "already in use" isn't mapped to a refusal (persistence/sqlite/conversation/_store/titles.py).
+                if (e.code != INTERNAL_ERROR) throw e
+                throw RpcException(e.code, RENAME_FAILED, e.reason, e.data)
+            }
+            val final = (if (result?.containsKey("title") == true) result.string("title") else title).orEmpty().trim()
+            _state.update { it.copy(title = final.ifEmpty { null }) }
+            return@runOnGateway if (final.isEmpty()) "Title cleared." else "Title set: $final"
+        }
         val result = client.request(
             "session.title",
             buildJsonObject {
@@ -1138,7 +1391,11 @@ class ChatSession(
             if (!loadAllHistory()) return null
             withHiddenRows(it)
         }
-        return branchKeeping(keep)
+        return branchKeeping(keep) {
+            if (count == null || keep == null) return@branchKeeping null
+            // Past the loaded rows (turns of ours since they were read): counted on the rows as stored now.
+            lastCountedRowId(keep, rows) ?: currentRows()?.let { lastCountedRowId(withHiddenRows(count, it), it) ?: it.lastOrNull()?.id }
+        }
     }
 
     /**
@@ -1154,26 +1411,70 @@ class ChatSession(
         val index = messages.indexOfFirst { it.key == key }
         if (index < 0) return null
         // Up to the row the next message starts at; the last message keeps every row.
-        val next = messages.drop(index + 1).firstNotNullOfOrNull { message -> storedRowId(message.key) }
+        val next = messages.drop(index + 1).firstNotNullOfOrNull { message -> message.firstStoredRowId() }
         val end = next?.let { id -> rows.indexOfFirst { it.id == id } }?.takeIf { it >= 0 } ?: rows.size
-        return branchKeeping(rows.take(end).count { it.countsInBranch })
+        val message = messages[index]
+        // The session authority cuts at a row id: the newest stored row the message reaches.
+        return branchKeeping(rows.take(end).count { it.countsInBranch }) {
+            if (message.firstStoredRowId() != null) rows.take(end).lastOrNull()?.id else liveRowId(messages, index)
+        }
     }
 
-    private suspend fun branchKeeping(keep: Int?): Pair<String, String?>? {
+    /**
+     * The newest stored row of the message at [index], shown from the live stream. The loaded rows don't have it
+     * (they are read on opening, not after each turn of ours), so it is placed among the rows stored since: the
+     * live prompts are those rows' prompts in order, and a reply reaches up to the next prompt's row. Null when
+     * they can't be read, or don't pair up (a prompt that never reached the gateway).
+     */
+    private suspend fun liveRowId(messages: List<ChatMessage>, index: Int): Long? {
+        val message = messages[index]
+        if (message is ChatMessage.User) message.rowId?.let { return it }
+        val known = rows.mapNotNullTo(HashSet()) { it.id }
+        val since = currentRows()?.takeLastWhile { it.id !in known } ?: return null
+        // Read as the chat shows them: a `user` row may be a note (a model switch, a finished process), not a prompt.
+        val prompts = historyToMessages(since).filterIsInstance<ChatMessage.User>().mapNotNullTo(HashSet()) { it.firstStoredRowId() }
+        val stored = since.indices.filter { since[it].id in prompts }
+        val live = messages.withIndex().filter { it.value is ChatMessage.User && it.value.firstStoredRowId() == null }
+        if (live.size != stored.size) return null
+        val sent = live.count { it.index <= index }
+        if (message is ChatMessage.User) return since[stored[sent - 1]].id
+        val end = stored.getOrNull(sent) ?: since.size
+        return (since.getOrNull(end - 1) ?: rows.lastOrNull())?.id
+    }
+
+    /** The stored row a message starts at. */
+    private fun ChatMessage.firstStoredRowId(): Long? =
+        storedRowId(key)
+
+    /**
+     * A new chat with the first [keep] rows `session.branch` counts, or the whole chat when null. The session
+     * authority has no `session.branch`: there it is a `session.mutate` branch up to and with the row [through]
+     * finds, asked only there.
+     */
+    private suspend fun branchKeeping(keep: Int?, through: suspend () -> Long?): Pair<String, String?>? {
         var branched: Pair<String, String?>? = null
         runOnGateway("/branch") { client, runtimeId ->
-            val params = buildJsonObject {
-                put("session_id", runtimeId)
-                keep?.let { put("count", it) }
+            val result = if (client.sessionAuthority) {
+                val row = if (keep == null) null else through() ?: throw RpcException(0, BRANCH_ROW_UNKNOWN)
+                mutateFenced(client, runtimeId, "branch", CHANGED_WHILE_BRANCHING) {
+                    row?.let { put("through_message_id", it) }
+                }
+            } else {
+                val params = buildJsonObject {
+                    put("session_id", runtimeId)
+                    keep?.let { put("count", it) }
+                }
+                try {
+                    client.request(if (keep == null) "session.branch_whole" else "session.branch", params) as? JsonObject
+                } catch (e: RpcException) {
+                    // Gateways older than branch_whole only have session.branch.
+                    if (e.code != METHOD_NOT_FOUND) throw e
+                    client.request("session.branch", params) as? JsonObject
+                }
             }
-            val result = try {
-                client.request(if (keep == null) "session.branch_whole" else "session.branch", params) as? JsonObject
-            } catch (e: RpcException) {
-                // Gateways older than branch_whole only have session.branch.
-                if (e.code != METHOD_NOT_FOUND) throw e
-                client.request("session.branch", params) as? JsonObject
-            }
-            val stored = result.string("stored_session_id") ?: throw RpcException(0, "The gateway didn't say where the branch went.")
+            // The session authority names the new chat `branched_session_id` and leaves its title to the chat list.
+            val stored = result.string("stored_session_id") ?: result.string("branched_session_id")
+                ?: throw RpcException(0, "The gateway didn't say where the branch went.")
             val title = result.string("title")?.takeIf { it.isNotBlank() }
             branched = stored to title
             "Branched into ${title?.let { "“$it”" } ?: "a new chat"}."
@@ -1182,10 +1483,79 @@ class ChatSession(
     }
 
     /**
+     * A `session.mutate` [operation] (`branch`, `model`, `rename`, `compress`) on the session authority
+     * (gateway/session_mutations.py), as Hermes Desktop sends it: fenced by the session's revision and execution
+     * generation. A refusal for stale ones carries the current ones, so it goes once more with those; a second refusal
+     * is the error, as [changed].
+     */
+    @OptIn(ExperimentalUuidApi::class)
+    private suspend fun mutateFenced(
+        client: JsonRpcClient,
+        runtimeId: String,
+        operation: String,
+        changed: String,
+        timeoutMs: Long = 30_000,
+        payload: JsonObjectBuilder.() -> Unit,
+    ): JsonObject? {
+        suspend fun send(expectedRevision: Long, expectedGeneration: Long) = client.request(
+            "session.mutate",
+            buildJsonObject {
+                put("session_id", runtimeId)
+                // Nothing is stored for a refused request, so each attempt is its own.
+                put("request_id", Uuid.random().toString())
+                put("expected_revision", expectedRevision)
+                put("expected_generation", expectedGeneration)
+                put("operation", operation)
+                putJsonObject("payload", payload)
+            },
+            timeoutMs = timeoutMs,
+        ) as? JsonObject
+        return try {
+            // Unknown only if the gateway sent neither; its refusal then says what they are.
+            send(revision ?: 0, executionGeneration ?: 0)
+        } catch (e: RpcException) {
+            val fresh = e.data.long("revision")
+            val generation = e.data.long("execution_generation")
+            if (e.reason !in FENCE_REFUSALS) throw e
+            // hermes-agent v0.22.1 refuses without the current ones, so there is nothing to retry with.
+            if (fresh == null || generation == null) throw RpcException(e.code, changed, e.reason, e.data)
+            revision = fresh
+            executionGeneration = generation
+            try {
+                send(fresh, generation)
+            } catch (again: RpcException) {
+                if (again.reason !in FENCE_REFUSALS) throw again
+                throw RpcException(again.code, changed, again.reason, again.data)
+            }
+        }
+    }
+
+    /**
+     * The loaded rows with those stored since joined on, read without showing them; null when the newest page
+     * couldn't be read, no longer meets them, or (none loaded) may not start at the chat's first row.
+     */
+    private suspend fun currentRows(): List<SessionMessage>? {
+        val id = _state.value.storedSessionId ?: return null
+        val page = (sessions.messages(gateway, id, limit = HISTORY_PAGE_MAX, profile = profile) as? ApiResult.Success)?.value?.messages
+            ?: return null
+        if (rows.isEmpty() && page.size >= HISTORY_PAGE_MAX) return null
+        return rows.afterNewestPage(page, HISTORY_PAGE_MAX)
+    }
+
+    /** The id of the [keep]th of [rows] `session.branch` counts; null when there are fewer. */
+    private fun lastCountedRowId(keep: Int, rows: List<SessionMessage>): Long? {
+        var counted = 0
+        for (row in rows) {
+            if (row.countsInBranch && ++counted == keep) return row.id
+        }
+        return null
+    }
+
+    /**
      * How many stored user and assistant rows with text the first [visible] shown ones reach, as `session.branch`
      * counts them (`_visible_branch_history`): with the hidden rows among them.
      */
-    private fun withHiddenRows(visible: Int): Int {
+    private fun withHiddenRows(visible: Int, rows: List<SessionMessage> = this.rows): Int {
         var seen = 0
         var counted = 0
         for (row in rows) {
@@ -1303,6 +1673,9 @@ class ChatSession(
      * as the next prompt instead; a gateway that can't steer (no such method, or an agent without it) gets a
      * plain prompt, which its busy mode folds in as before.
      *
+     * On the session authority, a refusal that came before any agent saw the text (the turn it was meant for
+     * ended) sends it as the next prompt too. A `rejected` the agent may already have read isn't sent again.
+     *
      * A steer the turn ended before reading isn't lost: the gateway queues the leftover as the next prompt,
      * and that turn shows up like one started elsewhere, its prompt pulled from the transcript.
      */
@@ -1317,22 +1690,37 @@ class ChatSession(
         _state.update {
             it.copy(messages = it.messages + ChatMessage.User(key, trimmed, pending = true), keySeq = it.keySeq + 1, error = null)
         }
-        val status = try {
-            (client.request("session.steer", buildJsonObject {
-                put("session_id", runtimeId)
-                put("text", trimmed)
-            }) as? JsonObject).string("status")
+        val reply = try {
+            steerOnGateway(client, runtimeId, trimmed)
         } catch (e: CancellationException) {
             throw e
         } catch (e: RpcException) {
             removeMessage(key)
             if (e.code in STEER_UNSUPPORTED) return submit(trimmed)
+            // Refused before any agent saw it: the turn it was meant for is gone, or can't take a steer. It runs next.
+            if (client.sessionAuthority && e.reason in UNDELIVERED_STEER_REFUSALS) return submit(trimmed, queue = true)
             _state.update { it.copy(error = e.message.ifBlank { "Couldn't steer the reply." }) }
+            return SendOutcome.NotSent
+        } catch (e: SteerNotSent) {
+            // The running turn couldn't be read, so nothing went out: the text goes back.
+            removeMessage(key)
+            _state.update { it.copy(error = "Couldn't reach the running reply, so the steer wasn't sent.") }
             return SendOutcome.NotSent
         } catch (e: Exception) {
             // Out without a reply: the agent may have read it, so it isn't handed back to go twice. Like a
             // lost correction, the bubble stays marked; a steer leaves nothing in the transcript to settle it.
-            return settleUnanswered(key, arrived = null, UnsettledPrompt(trimmed, display = null, startsTurn = false)) {}
+            return settleUnanswered(key, arrived = null, UnsettledPrompt(trimmed, display = null, startsTurn = false, steer = true)) {}
+        }
+        val status = reply.string("status")
+        if (status == STEER_REJECTED && client.sessionAuthority && reply.boolean("delivered") != false) {
+            // The session authority's plain `rejected` can follow delivery (a steer whose acknowledgement timed
+            // out), so it isn't sent again; only `delivered: false` says no agent saw it.
+            return settleUnanswered(
+                key,
+                arrived = null,
+                UnsettledPrompt(trimmed, display = null, startsTurn = false, steer = true),
+                unknownError = STEER_MAYBE_DELIVERED,
+            ) {}
         }
         if (status != STEER_ACCEPTED) {
             // Turned down: the turn ended meanwhile, or the agent can't take it now. It runs next instead.
@@ -1345,6 +1733,50 @@ class ChatSession(
         }
         return SendOutcome.Sent
     }
+
+    /**
+     * Sends `session.steer` for [text]. The session authority takes the running turn's `execution_generation`
+     * with it, and refuses the steer without one (gateway/session_busy_controls.py `correct`); other gateways
+     * take only the id and the text, and refuse any other key. A generation that isn't known yet is read with
+     * `session.resume` first; null when that shows no turn running, so nothing went to one. One the authority
+     * calls stale isn't tried again with a newer one, as Desktop doesn't: the turn running by then may be
+     * another prompt's, so the caller sends the text as the next prompt.
+     *
+     * @throws SteerNotSent when the running turn couldn't be read.
+     */
+    private suspend fun steerOnGateway(client: JsonRpcClient, runtimeId: String, text: String): JsonObject? {
+        suspend fun send(id: String, generation: Long?) = client.request(
+            "session.steer",
+            buildJsonObject {
+                put("session_id", id)
+                put("text", text)
+                generation?.let { put("execution_generation", it) }
+            },
+        ) as? JsonObject
+        if (!client.sessionAuthority) return send(runtimeId, null)
+        executionGeneration?.let { return send(runtimeId, it) }
+        val fresh = try {
+            attach(client, reconnected = true)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Not left "Attaching": the chat shows the failure with its retry, as a failed send's attach does.
+            _state.update {
+                if (it.attachment !is Attachment.Attaching) it
+                else it.copy(
+                    attachment = Attachment.Failed(e.message ?: "Couldn't open the session."),
+                    // As runCatchingAttach: a chat the gateway turned down has no turn left to follow.
+                    running = it.running && e !is RpcException,
+                )
+            }
+            throw SteerNotSent(e)
+        }
+        val generation = executionGeneration?.takeIf { _state.value.running } ?: return null
+        return send(fresh, generation)
+    }
+
+    /** A steer that never went out: the running turn's generation couldn't be read ([cause]). */
+    private class SteerNotSent(cause: Throwable) : Exception(cause.message, cause)
 
     /**
      * Stops the running reply (`session.interrupt`), waits for the turn to settle, then sends [text] as a
@@ -1378,7 +1810,7 @@ class ChatSession(
         val client = connectedClient() ?: return null
         val runtimeId = _state.value.runtimeSessionId ?: return null
         try {
-            client.request("session.interrupt", buildJsonObject { put("session_id", runtimeId) })
+            interruptOnGateway(client, runtimeId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -1388,6 +1820,9 @@ class ChatSession(
             if (e is RpcException) runCatchingAttach(client, reconnected = true)
             return null
         }
+        // The session authority keeps what was queued behind a stopped turn and runs it next, so it stays on screen:
+        // handing its text back as well would send it twice.
+        if (client.sessionAuthority) return emptyList()
         var dropped = emptyList<String>()
         _state.update { state ->
             val (queued, kept) = state.messages.partition { it is ChatMessage.User && it.queued }
@@ -1395,6 +1830,28 @@ class ChatSession(
             state.copy(messages = kept)
         }
         return dropped
+    }
+
+    /**
+     * Sends `session.interrupt` with `execution_generation` when known (required by canonical session authority).
+     * If a session-authority socket lacks the generation, re-attaches first to fetch it. Returns the chat id the
+     * interrupt went to, which the re-attach can change.
+     */
+    private suspend fun interruptOnGateway(client: JsonRpcClient, runtimeId: String): String {
+        val targetId = if (executionGeneration == null && client.sessionAuthority && rowExists) {
+            attach(client, reconnected = true)
+        } else {
+            runtimeId
+        }
+        val gen = executionGeneration
+        client.request(
+            "session.interrupt",
+            buildJsonObject {
+                put("session_id", targetId)
+                gen?.let { put("execution_generation", it) }
+            },
+        )
+        return targetId
     }
 
     /** Stops one running subagent (`subagent.interrupt`); its `subagent.complete` follows. */
@@ -1449,12 +1906,26 @@ class ChatSession(
         }
         _state.update { it.copy(model = model, provider = provider) }
         return try {
-            val result = // --session: a pick on the phone must not quietly rewrite the profile default (config.yaml).
-            configSet("model", JsonPrimitive("$model --provider $provider --session")) {
+            val client = connectedClient() ?: throw RpcException(0, "Not connected to the gateway.")
+            // --session: a pick on the phone must not quietly rewrite the profile default (config.yaml).
+            suspend fun overConfigSet() = configSet("model", JsonPrimitive("$model --provider $provider --session")) {
                 if (confirm) put("confirm_expensive_model", true)
             }
-            if (result.boolean("confirm_required") == true) {
+            val result = if (client.sessionAuthority) {
+                try {
+                    mutateModel(client, model, provider, confirm)
+                } catch (e: RpcException) {
+                    // Every session authority so far (hermes-agent v0.22.1 on) has it; one that doesn't gets the old call.
+                    if (e.code != METHOD_NOT_FOUND) throw e
+                    overConfigSet()
+                }
+            } else {
+                overConfigSet()
+            }
+            // The session authority marks a guarded pick with both; key on either.
+            if (result.boolean("confirm_required") == true || result.string("status") == "confirmation_required") {
                 _state.update { it.copy(model = previous.model, provider = previous.provider) }
+                modelConfirm = result.string("confirm")?.let { Triple(model, provider, it) }
                 ModelSwitch.NeedsConfirmation(result.string("confirm_message") ?: "This model costs more than usual. Switch anyway?")
             } else {
                 ModelSwitch.Done
@@ -1488,6 +1959,29 @@ class ChatSession(
             throw e
         } catch (e: Exception) {
             _state.update { it.copy(reasoningEffort = previous.reasoningEffort, fast = previous.fast, error = e.message ?: "Couldn't change the setting.") }
+        }
+    }
+
+    /**
+     * The session authority refuses `config.set model` (`use_session_mutation_model`, gateway/session_busy_controls.py):
+     * there a pick is `session.mutate` `model`, as Hermes Desktop sends it. A guarded (expensive) target answers
+     * `confirmation_required` with a `confirm` token, and only that token applies it; [confirm] sends the one the
+     * gateway gave for this pick. A pick during a turn is deferred to the next one, which is still a switch.
+     */
+    private suspend fun mutateModel(client: JsonRpcClient, model: String, provider: String, confirm: Boolean): JsonObject? {
+        val runtimeId = ensureAttached(client)
+        val token = modelConfirm?.takeIf { confirm && it.first == model && it.second == provider }?.third
+        modelConfirm = null
+        return try {
+            mutateFenced(client, runtimeId, "model", CHANGED_WHILE_SWITCHING) {
+                put("model", model)
+                put("provider", provider)
+                token?.let { put("confirm", it) }
+            }
+        } catch (e: RpcException) {
+            // v0.22.1 refuses a pick during a turn; later versions defer it to the next turn.
+            if (e.reason != "session_busy") throw e
+            throw RpcException(e.code, SWITCH_WHEN_DONE, e.reason, e.data)
         }
     }
 
@@ -1538,7 +2032,16 @@ class ChatSession(
             return false
         }
         return try {
-            client.respond(request.id, result)
+            val delivery = request.delivery
+            val method = InputRequest.respondMethod(request)
+            if (delivery is InputRequestDelivery.PendingControl && method != null) {
+                // Refused before attaching, so nothing at all goes out.
+                InputRequest.pendingControlRefusal(request, result)?.let { throw IllegalArgumentException(it) }
+                val runtimeId = ensureAttached(client)
+                client.request(method, InputRequest.pendingControlParams(request, runtimeId, result))
+            } else {
+                client.respond(request.id, result)
+            }
             _state.update { state -> state.copy(inputRequests = state.inputRequests.filterNot { it.id == request.id }) }
             true
         } catch (e: CancellationException) {
@@ -1568,8 +2071,13 @@ class ChatSession(
 
     private suspend fun followEvents() {
         connection.events.collect { event ->
+            if (streamMutex.withLock { early?.add(event) } != null) return@collect
             val runtimeId = _state.value.runtimeSessionId ?: return@collect
             if (event.sessionId != runtimeId) return@collect
+            if (event.type == REPLAY_GAP) {
+                resumeAfterGap()
+                return@collect
+            }
             streamMutex.withLock { deliver(event) }
         }
     }
@@ -1654,6 +2162,17 @@ class ChatSession(
 
     private fun apply(event: GatewayEvent) {
         event.seq?.let { lastSeq = it }
+        // The session authority stamps a turn's events with its generation beside the payload; a few payloads carry it
+        // too. Only ever forward, as Desktop keeps it: a replayed or late event of an older turn must not rewind it.
+        (event.executionGeneration ?: (event.payload as? JsonObject).long("execution_generation"))?.let { seen ->
+            executionGeneration = maxOf(executionGeneration ?: seen, seen)
+        }
+        if (event.type == "session.info" || event.type == "session.updated") {
+            val payload = event.payload as? JsonObject
+            // A receipt names its session; only ever forward, as a replayed older one must not rewind it.
+            val ours = payload.string("session_id")?.let { it == _state.value.runtimeSessionId } ?: true
+            payload.long("revision")?.takeIf { ours }?.let { seen -> revision = maxOf(revision ?: seen, seen) }
+        }
         val now = nowSeconds()
         val noticesBefore = _state.value.notices
         // Cleared before the turn's end lands, so no rows laid out meanwhile still take it as running.
@@ -1694,8 +2213,12 @@ class ChatSession(
                     scope.launch { refreshSavedCopy() }
                 }
             }
-            "request.cancel" -> {
-                val id = (event.payload as? JsonObject).string("id") ?: return
+            "clarify.request", "approval.request" -> {
+                val parsed = InputRequest.parseEvent(event.type, event.payload as? JsonObject) ?: return
+                _state.update { it.copy(inputRequests = it.inputRequests.plusNew(listOf(parsed))) }
+            }
+            "request.cancel", "approval.cancelled", "clarify.settled", "approval.settled", "approval.responded" -> {
+                val id = InputRequest.settledId(event.type, event.payload as? JsonObject) ?: return
                 _state.update { state -> state.copy(inputRequests = state.inputRequests.filterNot { it.id == id }) }
             }
         }
@@ -1935,6 +2458,27 @@ class ChatSession(
      * with nothing to pick up from, reloads the transcript instead.
      */
     private suspend fun attach(client: JsonRpcClient, reconnected: Boolean = false): String = attachMutex.withLock {
+        if (client.sessionAuthority) streamMutex.withLock { early = mutableListOf() }
+        try {
+            resume(client, reconnected)
+        } finally {
+            early = null
+        }
+    }
+
+    /**
+     * The session authority ended this socket's subscription (the phone fell too far behind) and sends nothing more
+     * of the chat until it is resumed. The gap is too long to replay, so the transcript is read again.
+     */
+    private fun resumeAfterGap() {
+        val client = connectedClient()?.takeIf { it.sessionAuthority } ?: return
+        scope.launch {
+            streamMutex.withLock { lastSeq = null }
+            runCatchingAttach(client, reconnected = true)
+        }
+    }
+
+    private suspend fun resume(client: JsonRpcClient, reconnected: Boolean): String {
         val stored = _state.value.storedSessionId ?: error("No stored session to resume")
         _state.update { it.copy(attachment = Attachment.Attaching) }
         val result = client.request(
@@ -1948,19 +2492,15 @@ class ChatSession(
             },
         ) as? JsonObject ?: error("Empty session.resume reply")
         val runtimeId = result.string("session_id") ?: error("session.resume returned no session_id")
+        executionGeneration = result.long("execution_generation")
+        revision = result.long("revision")
         val running = result.boolean("running") == true
         // A turn already running when we attach is someone else's; reconcile with the stored rows when it ends.
         if (running && ownTurnsPending == 0) foreignTurn = true
         val inflight = result["inflight"] as? JsonObject
         turnStartedAt = result.double("turn_started_at").takeIf { running }
         // Questions asked while no socket of ours was attached; the gateway keeps them open for us.
-        val open = result["open_requests"].asObjectList().mapNotNull { snapshot ->
-            InputRequest.parse(
-                id = snapshot.string("id") ?: return@mapNotNull null,
-                method = snapshot.string("method") ?: return@mapNotNull null,
-                params = snapshot["params"] as? JsonObject ?: JsonObject(emptyMap()),
-            )
-        }
+        val open = InputRequest.parseResume(result)
         val streamed = inflight.string("assistant").orEmpty()
         val epoch = readyEpoch(client)
         val (resumable, catchingUp) = streamMutex.withLock {
@@ -1998,11 +2538,23 @@ class ChatSession(
                 inputRequests = open.plusNew(claimUnclaimed(runtimeId)),
                 keySeq = state.keySeq + 1,
             ).withInfo(result["info"] as? JsonObject).withTodos(TodoList.parse(result["todo_state"] as? JsonObject))
+                // Opened without one (a branch on the session authority, whose `session.mutate` names no title).
+                .let { if (it.title.isNullOrBlank()) it.copy(title = (result["info"] as? JsonObject).string("title")?.takeIf(String::isNotBlank)) else it }
                 // Nothing runs, so the agent is built; its clear may have gone while this phone was away.
                 .let { if (running || resumable) it else it.withoutAgentNotices() }
         }
         // Named by the try of the update that landed, not by one that lost to another change.
         if (running && !resumable) turnReplyKey = replyKey
+        // What came in while attaching goes through now, less what the reply already covers.
+        var gap = false
+        streamMutex.withLock {
+            val waiting = early.orEmpty().filter { it.sessionId == runtimeId }
+            early = null
+            val covered = result.long("last_sequence")?.takeUnless { resumable }
+            gap = waiting.any { it.type == REPLAY_GAP }
+            waiting.filterNot { event -> covered != null && event.seq != null && event.seq <= covered }.forEach(::deliver)
+        }
+        if (gap) resumeAfterGap()
         // Read before the turn's start was known, the rows merged its saved steps into the reply before them when its
         // prompt doesn't show: lay them out again, now apart, so they fold into the live reply.
         if (running && !resumable && turnStartedAt != null && _state.value.historyLoaded) {
@@ -2018,7 +2570,7 @@ class ChatSession(
             if (catchingUp) catchUp(client, runtimeId)
             refreshControl()
         }
-        runtimeId
+        return runtimeId
     }
 
     /** [withSavedStepsInLiveReply] for the running turn. */
@@ -2055,7 +2607,10 @@ class ChatSession(
             },
         ) as? JsonObject ?: error("Empty session.create reply")
         val runtimeId = result.string("session_id") ?: error("session.create returned no session_id")
-        if (!instruction.isNullOrBlank()) rowExists = true
+        executionGeneration = result.long("execution_generation")
+        revision = result.long("revision")
+        // The session authority stores every new chat's row on create, so a send after a lost link resumes it.
+        if (client.sessionAuthority || !instruction.isNullOrBlank()) rowExists = true
         streamMutex.withLock {
             lastSeq = null
             seqRuntime = runtimeId
@@ -2093,13 +2648,29 @@ class ChatSession(
         const val TERMINAL_COLUMNS = 80
 
         /** `prompt.submit` statuses that start (or queue) a turn of their own. */
-        val TURN_STARTING_STATUSES = setOf("streaming", "queued")
+        const val REPLAY_GAP = "session.replay_gap"
+
+        val TURN_STARTING_STATUSES = setOf("streaming", "queued", "started")
 
         /** `prompt.submit` statuses for text folded into the running turn (busy mode interrupt or steer). */
         val CORRECTION_STATUSES = setOf("redirected", "steered")
 
         /** `session.steer`'s status for a steer the running turn took in. */
         const val STEER_ACCEPTED = "queued"
+
+        /** `session.steer`'s status for a steer the agent didn't take, or (on the session authority) may have. */
+        const val STEER_REJECTED = "rejected"
+
+        /**
+         * Session-authority refusals of a steer that came before any agent saw it (session_busy_controls.py
+         * `correct`, Desktop's `UNDELIVERED_CORRECTION_REASONS`): safe to send as the next prompt.
+         */
+        val UNDELIVERED_STEER_REFUSALS = setOf("stale_generation", "execution_not_ready", "unsupported_control")
+
+        const val LOST_WHILE_SENDING = "Lost the connection while sending. Check that it isn't running before you send it again."
+
+        const val STEER_MAYBE_DELIVERED =
+            "Hermes may have read your steer, so it wasn't sent again. Check the reply before you send it again."
 
         /** `session.steer` errors for a gateway that can't steer: no such method, or an agent without `steer()`. */
         val STEER_UNSUPPORTED = setOf(METHOD_NOT_FOUND, 4010)
@@ -2128,6 +2699,8 @@ class ChatSession(
          */
         val STALE_REWIND_CODES = setOf(4018, 4030, 4004)
 
+        const val CHANGED_ELSEWHERE = "The chat changed somewhere else meanwhile. It's up to date now; try again."
+
         const val NOT_CONNECTED = "Not connected to the gateway."
 
         /** Looks at the transcript for a prompt sent without a reply: about 7 s in all. */
@@ -2138,6 +2711,26 @@ class ChatSession(
 
         /** JSON-RPC "method not found": the gateway predates a call. */
         const val METHOD_NOT_FOUND = -32601
+
+        /** `session.mutate` refusals for a stale `expected_revision` or `expected_generation`; they carry the current ones. */
+        val FENCE_REFUSALS = setOf("revision_conflict", "stale_generation")
+
+        const val BRANCH_ROW_UNKNOWN = "Couldn't find this message in the saved chat. Open the chat again, then branch from it."
+
+        const val CHANGED_WHILE_BRANCHING = "The chat changed on the gateway while branching. Try again."
+
+        const val CHANGED_WHILE_SWITCHING = "The chat changed on the gateway while switching the model. Try again."
+
+        const val SWITCH_WHEN_DONE = "The model can't change while a reply is running. Switch it when this one is done."
+
+        const val CHANGED_WHILE_RENAMING = "The chat changed on the gateway while renaming. Try again."
+
+        const val CHANGED_WHILE_COMPRESSING = "The chat changed on the gateway while compressing. Try again."
+
+        /** JSON-RPC "internal error". */
+        const val INTERNAL_ERROR = -32603
+
+        const val RENAME_FAILED = "The gateway couldn't rename the chat. Another chat may have this title already."
 
         /** A REST read of a session the gateway no longer has. */
         const val HTTP_NOT_FOUND = 404

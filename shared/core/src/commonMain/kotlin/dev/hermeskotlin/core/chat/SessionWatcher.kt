@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -74,7 +75,7 @@ class SessionWatcher(
     private val host: ChatHost,
     private val active: ActiveSessions,
     private val attention: AttentionTracker,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val maxWatched: Int = MAX_WATCHED,
     private val clock: () -> Long = { getTimeMillis() },
 ) {
@@ -82,6 +83,9 @@ class SessionWatcher(
 
     /** The watched chats by stored session id. */
     val chats: StateFlow<Map<String, WatchedChat>> = _chats.asStateFlow()
+
+    /** The watched chats with a turn heard running and not yet ended. */
+    private val midTurn = MutableStateFlow<Set<String>>(emptySet())
 
     private val _turnEnds = MutableSharedFlow<WatchedTurnEnd>(extraBufferCapacity = 16)
     val turnEnds: SharedFlow<WatchedTurnEnd> = _turnEnds.asSharedFlow()
@@ -143,8 +147,16 @@ class SessionWatcher(
     /** Sends [result] as the answer to [requestId] (see [InputAnswers]). False when it couldn't go out. */
     suspend fun answer(requestId: String, result: JsonObject): Boolean {
         val client = connectedClient() ?: return false
+        val found = find(requestId)
         return try {
-            client.respond(requestId, result)
+            val delivery = found?.second?.delivery
+            val method = found?.second?.let(InputRequest::respondMethod)
+            if (delivery is InputRequestDelivery.PendingControl && method != null) {
+                subscribe(client, found.first.runtimeId)
+                client.request(method, InputRequest.pendingControlParams(found.second, found.first.runtimeId, result))
+            } else {
+                client.respond(requestId, result)
+            }
             drop(requestId)
             attention.answered(requestId)
             true
@@ -160,6 +172,7 @@ class SessionWatcher(
         val chat = _chats.value[storedId] ?: return false
         val client = connectedClient() ?: return false
         return try {
+            subscribe(client, chat.runtimeId)
             client.request(
                 "prompt.submit",
                 buildJsonObject {
@@ -172,6 +185,57 @@ class SessionWatcher(
             throw e
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /**
+     * The session authority takes an answer or a prompt only from a socket attached to the chat, which one that has
+     * just reconnected may not be yet.
+     */
+    private suspend fun subscribe(client: JsonRpcClient, runtimeId: String): JsonObject? {
+        if (!client.sessionAuthority) return null
+        return client.request(
+            "session.resume",
+            buildJsonObject {
+                put("session_id", runtimeId)
+                put("omit_messages", true)
+            },
+        ) as? JsonObject
+    }
+
+    /** The authority ended this socket's subscription: take it up again, with whatever it is still waiting on. */
+    private suspend fun resumeAfterGap(storedId: String, runtimeId: String) {
+        val wasMidTurn = storedId in midTurn.value
+        // A slow phone is what causes a gap, so one failed resume isn't the end of watching the chat.
+        for (attempt in 1..GAP_ATTEMPTS) {
+            val client = connectedClient() ?: return
+            val since = clock()
+            val result = try {
+                subscribe(client, runtimeId) ?: return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                delay(GAP_RETRY_MS * attempt)
+                continue
+            }
+            val open = InputRequest.parseResume(result)
+            val now = clock()
+            _chats.update { all ->
+                val chat = all[storedId] ?: return@update all
+                // As after an attach: one heard since the call went out is as new as the reply.
+                val heard = chat.requests.filter { request -> (chat.arrivals[request.id] ?: 0) >= since && open.none { it.id == request.id } }
+                val requests = open + heard
+                all + (storedId to chat.copy(requests = requests, arrivals = requests.associate { it.id to (chat.arrivals[it.id] ?: now) }))
+            }
+            val running = result.boolean("running") == true
+            attention.watched(runtimeId, storedId, running, open)
+            // A turn that ended in the gap: its end never reaches this socket, as after an attach (see [attach]).
+            if (!running && wasMidTurn && storedId in midTurn.value) {
+                midTurn.update { it - storedId }
+                val title = _chats.value[storedId]?.title ?: return
+                _turnEnds.emit(WatchedTurnEnd(storedId, title, "", TurnOutcome.Complete, null))
+            }
+            return
         }
     }
 
@@ -220,8 +284,12 @@ class SessionWatcher(
             all + (storedId to (chat ?: WatchedChat(storedId, row.runtimeId, row.title)))
         }
         val result = try {
+            // The session authority has no `session.activate`. Its attach is `session.resume`, which subscribes this
+            // socket to the chat's events too, as Hermes Desktop's warm re-attach does
+            // (apps/desktop/src/api/canonical-protocol.ts). Its reply's replay fields stay here: an open chat reads
+            // its own resume.
             client.request(
-                "session.activate",
+                if (client.sessionAuthority) "session.resume" else "session.activate",
                 buildJsonObject {
                     put("session_id", row.runtimeId)
                     put("omit_messages", true)
@@ -242,13 +310,7 @@ class SessionWatcher(
         }
         val runtimeId = result.string("session_id") ?: row.runtimeId
         // Requests asked before this socket was attached: the gateway keeps them open and hands them over.
-        val open = result["open_requests"].asObjectList().mapNotNull { snapshot ->
-            InputRequest.parse(
-                id = snapshot.string("id") ?: return@mapNotNull null,
-                method = snapshot.string("method") ?: return@mapNotNull null,
-                params = snapshot["params"] as? JsonObject ?: JsonObject(emptyMap()),
-            )
-        }
+        val open = InputRequest.parseResume(result)
         val now = clock()
         _chats.update { all ->
             val chat = all[storedId] ?: return@update all
@@ -261,7 +323,10 @@ class SessionWatcher(
         val running = result.boolean("running") == true
         attention.watched(runtimeId, storedId, running, open)
         // A turn that started while this socket wasn't attached (an idle chat isn't attached again).
-        if (running) _turnStarts.emit(storedId)
+        if (running) {
+            midTurn.update { it + storedId }
+            _turnStarts.emit(storedId)
+        }
         // The list showed it running, but the turn ended before the attach: its end never reaches this socket.
         // The reply's text isn't at hand, so it's told without it.
         else if (row.status.running) {
@@ -287,12 +352,27 @@ class SessionWatcher(
         val chat = _chats.value.values.firstOrNull { it.runtimeId == runtimeId } ?: return
         val payload = event.payload as? JsonObject
         when (event.type) {
-            "request.cancel", "approval.cancelled" -> (payload.string("id") ?: payload.string("request_id"))?.let(::drop)
+            "clarify.request", "approval.request" -> {
+                val parsed = InputRequest.parseEvent(event.type, payload) ?: return
+                val now = clock()
+                _chats.update { all ->
+                    val current = all[chat.storedId] ?: return@update all
+                    if (current.requests.any { it.id == parsed.id }) return@update all
+                    all + (chat.storedId to current.copy(requests = current.requests + parsed, arrivals = current.arrivals + (parsed.id to now)))
+                }
+            }
+            "request.cancel", "approval.cancelled", "clarify.settled", "approval.settled", "approval.responded" ->
+                InputRequest.settledId(event.type, payload)?.let(::drop)
             "session.title" -> payload.string("title")?.takeIf { it.isNotBlank() }?.let { title ->
                 _chats.update { all -> all[chat.storedId]?.let { all + (chat.storedId to it.copy(title = title)) } ?: all }
             }
-            "message.start" -> _turnStarts.emit(chat.storedId)
+            "session.replay_gap" -> scope.launch { resumeAfterGap(chat.storedId, runtimeId) }
+            "message.start" -> {
+                midTurn.update { it + chat.storedId }
+                _turnStarts.emit(chat.storedId)
+            }
             "message.complete" -> {
+                midTurn.update { it - chat.storedId }
                 // Nothing can still wait once the turn is over.
                 _chats.update { all -> all[chat.storedId]?.let { all + (chat.storedId to it.copy(requests = emptyList(), arrivals = emptyMap())) } ?: all }
                 val outcome = when (payload.string("status")) {
@@ -332,6 +412,8 @@ class SessionWatcher(
     private companion object {
         /** Chats attached on one socket at most. With no way to detach, each stays until the socket closes. */
         const val MAX_WATCHED = 10
+        private const val GAP_ATTEMPTS = 3
+        private const val GAP_RETRY_MS = 2_000L
         const val METHOD_NOT_FOUND = -32601
 
         /** Connecting or retrying: no socket, but one is on its way. */
