@@ -486,6 +486,21 @@ class SessionWatcherTest {
     }
 
     @Test
+    fun onTheSessionAuthorityAReplyFromANotificationAttachesTheChatFirst() = runTest {
+        live.value = listOf(Row("a", "working"))
+        val watcher = setup(authority = true).watcher
+        watcher.chats.first { "a" in it }
+        runCurrent()
+        val before = sentMethods("session.resume").size
+
+        assertTrue(watcher.reply("a", "go on"))
+
+        assertEquals(before + 1, sentMethods("session.resume").size)
+        val methods = gateway.sent.map { it["method"]?.jsonPrimitive?.contentOrNull }
+        assertTrue(methods.lastIndexOf("session.resume") < methods.lastIndexOf("prompt.submit"))
+    }
+
+    @Test
     fun onAnOlderGatewayTheWatcherStillAttachesWithSessionActivate() = runTest {
         live.value = listOf(Row("a", "working"))
         val watcher = setup(authority = false).watcher

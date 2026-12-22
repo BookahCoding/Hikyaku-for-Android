@@ -22,6 +22,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -419,6 +420,28 @@ class ChatSessionTest {
         assertEquals(emptyList(), chat.interrupt())
         assertEquals("2", transport.sent.value.single { it.isCall("session.interrupt") }.param("execution_generation"))
         assertTrue(chat.state.value.messages.any { it.textOf() == "then the tests" })
+    }
+
+    @Test
+    fun anApprovalThatArrivesWhileTheAuthorityChatIsAttachingIsShown() = runTest {
+        val (connection, transport) = setup(backgroundScope, mapOf("session.resume" to SILENT), ready = AUTHORITY_READY)
+        connection.state.first { it is ConnectionState.Connected }
+        val chat = ChatSession(url, "stored-1", "Greeting", connection, SessionsApi(client()), backgroundScope)
+        chat.start()
+        val resume = transport.awaitSent { it.isCall("session.resume") }
+        transport.push(event("approval.request", "stored-1", """{"prompt_id":"p1","command":"ls","choices":["once","deny"],"execution_generation":2}"""))
+        runCurrent()
+        transport.push("""{"jsonrpc":"2.0","id":${resume["id"]},"result":{"session_id":"stored-1","running":true,"execution_generation":2,"last_sequence":0}}""")
+
+        assertEquals(1, chat.state.first { it.inputRequests.isNotEmpty() }.inputRequests.size)
+    }
+
+    @Test
+    fun aReplayGapResumesTheAuthorityChat() = runTest {
+        val (_, transport) = authorityChat(backgroundScope) { null }
+        transport.push(event("session.replay_gap", "stored-1"))
+
+        transport.sent.first { sent -> sent.count { it.isCall("session.resume") } == 2 }
     }
 
     /** A chat attached as rt1 whose turn is streaming "Working". */

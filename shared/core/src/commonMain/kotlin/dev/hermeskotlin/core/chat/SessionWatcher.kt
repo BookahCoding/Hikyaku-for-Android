@@ -74,7 +74,7 @@ class SessionWatcher(
     private val host: ChatHost,
     private val active: ActiveSessions,
     private val attention: AttentionTracker,
-    scope: CoroutineScope,
+    private val scope: CoroutineScope,
     private val maxWatched: Int = MAX_WATCHED,
     private val clock: () -> Long = { getTimeMillis() },
 ) {
@@ -148,6 +148,7 @@ class SessionWatcher(
             val delivery = found?.second?.delivery
             val method = found?.second?.let(InputRequest::respondMethod)
             if (delivery is InputRequestDelivery.PendingControl && method != null) {
+                subscribe(client, found.first.runtimeId)
                 client.request(method, InputRequest.pendingControlParams(found.second, found.first.runtimeId, result))
             } else {
                 client.respond(requestId, result)
@@ -167,6 +168,7 @@ class SessionWatcher(
         val chat = _chats.value[storedId] ?: return false
         val client = connectedClient() ?: return false
         return try {
+            subscribe(client, chat.runtimeId)
             client.request(
                 "prompt.submit",
                 buildJsonObject {
@@ -179,6 +181,39 @@ class SessionWatcher(
             throw e
         } catch (e: Exception) {
             false
+        }
+    }
+
+    /**
+     * The session authority takes an answer or a prompt only from a socket attached to the chat, which one that has
+     * just reconnected may not be yet.
+     */
+    private suspend fun subscribe(client: JsonRpcClient, runtimeId: String): JsonObject? {
+        if (!client.sessionAuthority) return null
+        return client.request(
+            "session.resume",
+            buildJsonObject {
+                put("session_id", runtimeId)
+                put("omit_messages", true)
+            },
+        ) as? JsonObject
+    }
+
+    /** The authority ended this socket's subscription: take it up again, with whatever it is still waiting on. */
+    private suspend fun resumeAfterGap(storedId: String, runtimeId: String) {
+        val client = connectedClient() ?: return
+        val result = try {
+            subscribe(client, runtimeId) ?: return
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return
+        }
+        val open = InputRequest.parseResume(result)
+        val now = clock()
+        _chats.update { all ->
+            val chat = all[storedId] ?: return@update all
+            all + (storedId to chat.copy(requests = open, arrivals = open.associate { it.id to (chat.arrivals[it.id] ?: now) }))
         }
     }
 
@@ -306,6 +341,7 @@ class SessionWatcher(
             "session.title" -> payload.string("title")?.takeIf { it.isNotBlank() }?.let { title ->
                 _chats.update { all -> all[chat.storedId]?.let { all + (chat.storedId to it.copy(title = title)) } ?: all }
             }
+            "session.replay_gap" -> scope.launch { resumeAfterGap(chat.storedId, runtimeId) }
             "message.start" -> _turnStarts.emit(chat.storedId)
             "message.complete" -> {
                 // Nothing can still wait once the turn is over.

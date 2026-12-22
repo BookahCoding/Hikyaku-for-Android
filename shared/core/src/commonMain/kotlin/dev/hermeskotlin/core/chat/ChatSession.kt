@@ -158,6 +158,12 @@ class ChatSession(
     /** Live events held back while the gap before them is filled; null when nothing is being caught up. */
     private var held: MutableList<GatewayEvent>? = null
 
+    /**
+     * On the session authority, the events that came while an attach was in flight; null otherwise. It subscribes this
+     * socket before its `session.resume` reply is read, so an approval or a turn's end can land in between.
+     */
+    @kotlin.concurrent.Volatile private var early: MutableList<GatewayEvent>? = null
+
     /** Orders applying events, holding them and filling gaps, which run on different threads. Never held across I/O. */
     private val streamMutex = Mutex()
 
@@ -2053,8 +2059,13 @@ class ChatSession(
 
     private suspend fun followEvents() {
         connection.events.collect { event ->
+            if (streamMutex.withLock { early?.add(event) } != null) return@collect
             val runtimeId = _state.value.runtimeSessionId ?: return@collect
             if (event.sessionId != runtimeId) return@collect
+            if (event.type == REPLAY_GAP) {
+                resumeAfterGap()
+                return@collect
+            }
             streamMutex.withLock { deliver(event) }
         }
     }
@@ -2435,6 +2446,27 @@ class ChatSession(
      * with nothing to pick up from, reloads the transcript instead.
      */
     private suspend fun attach(client: JsonRpcClient, reconnected: Boolean = false): String = attachMutex.withLock {
+        if (client.sessionAuthority) streamMutex.withLock { early = mutableListOf() }
+        try {
+            resume(client, reconnected)
+        } finally {
+            early = null
+        }
+    }
+
+    /**
+     * The session authority ended this socket's subscription (the phone fell too far behind) and sends nothing more
+     * of the chat until it is resumed. The gap is too long to replay, so the transcript is read again.
+     */
+    private fun resumeAfterGap() {
+        val client = connectedClient()?.takeIf { it.sessionAuthority } ?: return
+        scope.launch {
+            streamMutex.withLock { lastSeq = null }
+            runCatchingAttach(client, reconnected = true)
+        }
+    }
+
+    private suspend fun resume(client: JsonRpcClient, reconnected: Boolean): String {
         val stored = _state.value.storedSessionId ?: error("No stored session to resume")
         _state.update { it.copy(attachment = Attachment.Attaching) }
         val result = client.request(
@@ -2501,6 +2533,16 @@ class ChatSession(
         }
         // Named by the try of the update that landed, not by one that lost to another change.
         if (running && !resumable) turnReplyKey = replyKey
+        // What came in while attaching goes through now, less what the reply already covers.
+        var gap = false
+        streamMutex.withLock {
+            val waiting = early.orEmpty().filter { it.sessionId == runtimeId }
+            early = null
+            val covered = result.long("last_sequence")?.takeUnless { resumable }
+            gap = waiting.any { it.type == REPLAY_GAP }
+            waiting.filterNot { event -> covered != null && event.seq != null && event.seq <= covered }.forEach(::deliver)
+        }
+        if (gap) resumeAfterGap()
         // Read before the turn's start was known, the rows merged its saved steps into the reply before them when its
         // prompt doesn't show: lay them out again, now apart, so they fold into the live reply.
         if (running && !resumable && turnStartedAt != null && _state.value.historyLoaded) {
@@ -2516,7 +2558,7 @@ class ChatSession(
             if (catchingUp) catchUp(client, runtimeId)
             refreshControl()
         }
-        runtimeId
+        return runtimeId
     }
 
     /** [withSavedStepsInLiveReply] for the running turn. */
@@ -2594,6 +2636,8 @@ class ChatSession(
         const val TERMINAL_COLUMNS = 80
 
         /** `prompt.submit` statuses that start (or queue) a turn of their own. */
+        const val REPLAY_GAP = "session.replay_gap"
+
         val TURN_STARTING_STATUSES = setOf("streaming", "queued", "started")
 
         /** `prompt.submit` statuses for text folded into the running turn (busy mode interrupt or steer). */
