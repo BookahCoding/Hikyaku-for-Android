@@ -405,6 +405,22 @@ class ChatSessionTest {
         assertEquals(listOf("hello", "Hi! What next?", "Working"), chat.state.value.messages.map { it.textOf() })
     }
 
+    @Test
+    fun stopOnTheSessionAuthorityKeepsWhatWasQueuedBecauseItStillRuns() = runTest {
+        val (chat, transport) = authorityChat(
+            backgroundScope,
+            mapOf("prompt.submit" to """{"status":"queued"}""", "session.interrupt" to """{"status":"interrupted"}"""),
+        ) { null }
+        transport.push(event("message.start", "stored-1"))
+        transport.push(event("message.delta", "stored-1", """{"text":"Working"}"""))
+        chat.state.first { s -> (s.messages.last() as? ChatMessage.Assistant)?.text == "Working" }
+        assertTrue(chat.send("then the tests", queue = true))
+
+        assertEquals(emptyList(), chat.interrupt())
+        assertEquals("2", transport.sent.value.single { it.isCall("session.interrupt") }.param("execution_generation"))
+        assertTrue(chat.state.value.messages.any { it.textOf() == "then the tests" })
+    }
+
     /** A chat attached as rt1 whose turn is streaming "Working". */
     private suspend fun runningChat(scope: CoroutineScope, results: Map<String, String>): Pair<ChatSession, FakeTransport> {
         val (connection, transport) = setup(scope, mapOf("session.resume" to """{"session_id":"rt1","running":false}""") + results)

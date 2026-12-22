@@ -1802,6 +1802,9 @@ class ChatSession(
             if (e is RpcException) runCatchingAttach(client, reconnected = true)
             return null
         }
+        // The session authority keeps what was queued behind a stopped turn and runs it next, so it stays on screen:
+        // handing its text back as well would send it twice.
+        if (client.sessionAuthority) return emptyList()
         var dropped = emptyList<String>()
         _state.update { state ->
             val (queued, kept) = state.messages.partition { it is ChatMessage.User && it.queued }
@@ -2591,7 +2594,7 @@ class ChatSession(
         const val TERMINAL_COLUMNS = 80
 
         /** `prompt.submit` statuses that start (or queue) a turn of their own. */
-        val TURN_STARTING_STATUSES = setOf("streaming", "queued")
+        val TURN_STARTING_STATUSES = setOf("streaming", "queued", "started")
 
         /** `prompt.submit` statuses for text folded into the running turn (busy mode interrupt or steer). */
         val CORRECTION_STATUSES = setOf("redirected", "steered")
