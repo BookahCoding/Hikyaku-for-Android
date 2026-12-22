@@ -215,6 +215,11 @@ class SessionWatcher(
             val chat = all[storedId] ?: return@update all
             all + (storedId to chat.copy(requests = open, arrivals = open.associate { it.id to (chat.arrivals[it.id] ?: now) }))
         }
+        val running = result.boolean("running") == true
+        attention.watched(runtimeId, storedId, running, open)
+        // The turn ended in the gap: its end never reaches this socket, as after an attach (see [attach]).
+        val title = _chats.value[storedId]?.title ?: return
+        if (!running) _turnEnds.emit(WatchedTurnEnd(storedId, title, "", TurnOutcome.Complete, null))
     }
 
     private suspend fun watch(client: JsonRpcClient): Unit = coroutineScope {

@@ -501,6 +501,21 @@ class SessionWatcherTest {
     }
 
     @Test
+    fun onTheSessionAuthorityAReplayGapTellsOfATurnThatEndedInIt() = runTest {
+        live.value = listOf(Row("a", "working"))
+        val watcher = setup(authority = true).watcher
+        watcher.chats.first { "a" in it }
+        runCurrent()
+        val end = async { watcher.turnEnds.first() }
+        runCurrent()
+        activateRunning = false
+
+        sockets.last().push(event("session.replay_gap", "rt-a"))
+
+        assertEquals("a", end.await().storedId)
+    }
+
+    @Test
     fun onAnOlderGatewayTheWatcherStillAttachesWithSessionActivate() = runTest {
         live.value = listOf(Row("a", "working"))
         val watcher = setup(authority = false).watcher

@@ -437,6 +437,23 @@ class ChatSessionTest {
     }
 
     @Test
+    fun ofWhatArrivedWhileAttachingOnlyWhatTheResumeDoesNotCoverIsApplied() = runTest {
+        val (connection, transport) = setup(backgroundScope, mapOf("session.resume" to SILENT), ready = AUTHORITY_READY)
+        connection.state.first { it is ConnectionState.Connected }
+        val chat = ChatSession(url, "stored-1", "Greeting", connection, SessionsApi(client()), backgroundScope)
+        chat.start()
+        val resume = transport.awaitSent { it.isCall("session.resume") }
+        transport.push(event("approval.request", "stored-1", """{"prompt_id":"old","command":"ls","choices":["once","deny"],"execution_generation":2}""", seq = 4))
+        transport.push(event("approval.request", "stored-1", """{"prompt_id":"new","command":"pwd","choices":["once","deny"],"execution_generation":2}""", seq = 6))
+        runCurrent()
+        transport.push("""{"jsonrpc":"2.0","id":${resume["id"]},"result":{"session_id":"stored-1","running":true,"execution_generation":2,"last_sequence":5}}""")
+
+        val shown = chat.state.first { it.inputRequests.isNotEmpty() }.inputRequests
+        assertEquals(1, shown.size)
+        assertTrue(shown.single().toString().contains("pwd"))
+    }
+
+    @Test
     fun aReplayGapResumesTheAuthorityChat() = runTest {
         val (_, transport) = authorityChat(backgroundScope) { null }
         transport.push(event("session.replay_gap", "stored-1"))
