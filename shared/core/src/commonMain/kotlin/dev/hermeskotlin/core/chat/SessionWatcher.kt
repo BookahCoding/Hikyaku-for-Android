@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -82,6 +83,9 @@ class SessionWatcher(
 
     /** The watched chats by stored session id. */
     val chats: StateFlow<Map<String, WatchedChat>> = _chats.asStateFlow()
+
+    /** The watched chats with a turn heard running and not yet ended. */
+    private val midTurn = MutableStateFlow<Set<String>>(emptySet())
 
     private val _turnEnds = MutableSharedFlow<WatchedTurnEnd>(extraBufferCapacity = 16)
     val turnEnds: SharedFlow<WatchedTurnEnd> = _turnEnds.asSharedFlow()
@@ -201,25 +205,38 @@ class SessionWatcher(
 
     /** The authority ended this socket's subscription: take it up again, with whatever it is still waiting on. */
     private suspend fun resumeAfterGap(storedId: String, runtimeId: String) {
-        val client = connectedClient() ?: return
-        val result = try {
-            subscribe(client, runtimeId) ?: return
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
+        val wasMidTurn = storedId in midTurn.value
+        // A slow phone is what causes a gap, so one failed resume isn't the end of watching the chat.
+        for (attempt in 1..GAP_ATTEMPTS) {
+            val client = connectedClient() ?: return
+            val since = clock()
+            val result = try {
+                subscribe(client, runtimeId) ?: return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                delay(GAP_RETRY_MS * attempt)
+                continue
+            }
+            val open = InputRequest.parseResume(result)
+            val now = clock()
+            _chats.update { all ->
+                val chat = all[storedId] ?: return@update all
+                // As after an attach: one heard since the call went out is as new as the reply.
+                val heard = chat.requests.filter { request -> (chat.arrivals[request.id] ?: 0) >= since && open.none { it.id == request.id } }
+                val requests = open + heard
+                all + (storedId to chat.copy(requests = requests, arrivals = requests.associate { it.id to (chat.arrivals[it.id] ?: now) }))
+            }
+            val running = result.boolean("running") == true
+            attention.watched(runtimeId, storedId, running, open)
+            // A turn that ended in the gap: its end never reaches this socket, as after an attach (see [attach]).
+            if (!running && wasMidTurn && storedId in midTurn.value) {
+                midTurn.update { it - storedId }
+                val title = _chats.value[storedId]?.title ?: return
+                _turnEnds.emit(WatchedTurnEnd(storedId, title, "", TurnOutcome.Complete, null))
+            }
             return
         }
-        val open = InputRequest.parseResume(result)
-        val now = clock()
-        _chats.update { all ->
-            val chat = all[storedId] ?: return@update all
-            all + (storedId to chat.copy(requests = open, arrivals = open.associate { it.id to (chat.arrivals[it.id] ?: now) }))
-        }
-        val running = result.boolean("running") == true
-        attention.watched(runtimeId, storedId, running, open)
-        // The turn ended in the gap: its end never reaches this socket, as after an attach (see [attach]).
-        val title = _chats.value[storedId]?.title ?: return
-        if (!running) _turnEnds.emit(WatchedTurnEnd(storedId, title, "", TurnOutcome.Complete, null))
     }
 
     private suspend fun watch(client: JsonRpcClient): Unit = coroutineScope {
@@ -306,7 +323,10 @@ class SessionWatcher(
         val running = result.boolean("running") == true
         attention.watched(runtimeId, storedId, running, open)
         // A turn that started while this socket wasn't attached (an idle chat isn't attached again).
-        if (running) _turnStarts.emit(storedId)
+        if (running) {
+            midTurn.update { it + storedId }
+            _turnStarts.emit(storedId)
+        }
         // The list showed it running, but the turn ended before the attach: its end never reaches this socket.
         // The reply's text isn't at hand, so it's told without it.
         else if (row.status.running) {
@@ -347,8 +367,12 @@ class SessionWatcher(
                 _chats.update { all -> all[chat.storedId]?.let { all + (chat.storedId to it.copy(title = title)) } ?: all }
             }
             "session.replay_gap" -> scope.launch { resumeAfterGap(chat.storedId, runtimeId) }
-            "message.start" -> _turnStarts.emit(chat.storedId)
+            "message.start" -> {
+                midTurn.update { it + chat.storedId }
+                _turnStarts.emit(chat.storedId)
+            }
             "message.complete" -> {
+                midTurn.update { it - chat.storedId }
                 // Nothing can still wait once the turn is over.
                 _chats.update { all -> all[chat.storedId]?.let { all + (chat.storedId to it.copy(requests = emptyList(), arrivals = emptyMap())) } ?: all }
                 val outcome = when (payload.string("status")) {
@@ -388,6 +412,8 @@ class SessionWatcher(
     private companion object {
         /** Chats attached on one socket at most. With no way to detach, each stays until the socket closes. */
         const val MAX_WATCHED = 10
+        private const val GAP_ATTEMPTS = 3
+        private const val GAP_RETRY_MS = 2_000L
         const val METHOD_NOT_FOUND = -32601
 
         /** Connecting or retrying: no socket, but one is on its way. */
