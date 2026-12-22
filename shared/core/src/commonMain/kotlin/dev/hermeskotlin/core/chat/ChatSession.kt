@@ -1428,9 +1428,9 @@ class ChatSession(
         return (since.getOrNull(end - 1) ?: rows.lastOrNull())?.id
     }
 
-    /** The stored row a message starts at: a folded group is keyed by its newest row, but starts at its first. */
+    /** The stored row a message starts at. */
     private fun ChatMessage.firstStoredRowId(): Long? =
-        storedRowId(((this as? ChatMessage.Event)?.event as? TranscriptEvent.SystemMessages)?.firstKey ?: key)
+        storedRowId(key)
 
     /**
      * A new chat with the first [keep] rows `session.branch` counts, or the whole chat when null. The session
@@ -2016,7 +2016,7 @@ class ChatSession(
             if (delivery is InputRequestDelivery.PendingControl && method != null) {
                 // Refused before attaching, so nothing at all goes out.
                 InputRequest.pendingControlRefusal(request, result)?.let { throw IllegalArgumentException(it) }
-                val runtimeId = liveRuntimeId(client) ?: ensureAttached(client)
+                val runtimeId = ensureAttached(client)
                 client.request(method, InputRequest.pendingControlParams(request, runtimeId, result))
             } else {
                 client.respond(request.id, result)
